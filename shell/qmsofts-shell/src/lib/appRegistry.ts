@@ -5,9 +5,30 @@ import type { AppDefinition } from "../types";
 // (preview/prod) points tiles at the right deployed app.
 //
 // Set in Railway / .env:
+//   VITE_QMS_URL=https://qms.qmsofts.com
+//   VITE_DOCM_URL=https://docm.qmsofts.com
 //   VITE_PARAKH_URL=https://parakh.qmsofts.com
 //   VITE_ERES_URL=https://eres.qmsofts.com
+//
+// A tile simply opens the app. The app sees it has no session and sends the
+// browser back here to /?authorize=1..., which this Portal answers at once
+// because the user is already signed in: one sign-in for every app, and no
+// token ever travels in a URL.
 export const APP_REGISTRY: AppDefinition[] = [
+  {
+    key: "qms",
+    name: "QMS",
+    tagline: "Deviations, CAPA, Change Control, Training",
+    url: import.meta.env.VITE_QMS_URL ?? "#",
+    glyph: "Q",
+  },
+  {
+    key: "docm",
+    name: "DocM",
+    tagline: "Controlled Documents",
+    url: import.meta.env.VITE_DOCM_URL ?? "#",
+    glyph: "D",
+  },
   {
     key: "parakh",
     name: "Parakh",

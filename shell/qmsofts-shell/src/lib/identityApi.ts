@@ -116,6 +116,28 @@ export async function changePassword(
   if (!res.ok) throw new Error(await parseError(res));
 }
 
+// ── One sign-in for every app ──────────────────────────────────────────────
+
+export interface AuthorizeResult {
+  code: string;
+  redirectUri: string;
+  state: string | null;
+}
+
+/** Asks Identity for a one-time code for an app; the app exchanges it itself. */
+export async function authorize(
+  token: string,
+  req: { app: string; redirectUri: string; codeChallenge: string; codeChallengeMethod: string; state: string | null }
+): Promise<AuthorizeResult> {
+  const res = await fetch(`${IDENTITY_URL}/api/auth/authorize`, {
+    method: "POST",
+    headers: authHeaders(token),
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) throw new Error(await parseError(res));
+  return res.json();
+}
+
 // ── Users (Admin) ───────────────────────────────────────────────────────────
 
 export interface AppGrant {

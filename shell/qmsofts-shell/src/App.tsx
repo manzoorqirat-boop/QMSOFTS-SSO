@@ -6,12 +6,16 @@ import { UserAdmin } from "./components/UserAdmin";
 import { SecuritySettings } from "./components/SecuritySettings";
 import { AuditViewer } from "./components/AuditViewer";
 import { ChangePassword } from "./components/ChangePassword";
+import { AuthorizeApp } from "./components/AuthorizeApp";
+import { clearAuthorizeRequest, readAuthorizeRequest } from "./lib/authorizeRequest";
 
 type View = "launcher" | "admin" | "settings" | "audit" | "password";
 
 function Gate() {
   const { user, loading, mustChangePassword, clearMustChange } = useAuth();
   const [view, setView] = useState<View>("launcher");
+  // An app (QMS, DocM, Parakh) sent the user here to sign in.
+  const [authorizeRequest, setAuthorizeRequest] = useState(() => readAuthorizeRequest());
 
   if (loading) return <div className="loading">Initializing secure session…</div>;
   if (!user) return <LoginScreen />;
@@ -19,6 +23,18 @@ function Gate() {
   // Forced password change blocks everything until done.
   if (mustChangePassword) {
     return <ChangePassword forced onDone={clearMustChange} />;
+  }
+
+  if (authorizeRequest) {
+    return (
+      <AuthorizeApp
+        request={authorizeRequest}
+        onCancel={() => {
+          clearAuthorizeRequest();
+          setAuthorizeRequest(null);
+        }}
+      />
+    );
   }
 
   switch (view) {

@@ -113,8 +113,9 @@ public class AppEntitlement
     /// The user's role WITHIN this app, e.g. "Approver" for ERES. Identity stores
     /// the assignment; each app defines what the role can do via its own frontend
     /// privilege config. Null/empty means "entitled, role assigned app-side".
+    /// Several roles are stored comma-separated ("QualityUser,TrainingCoordinator"); see AppRoleList.
     /// </summary>
-    [MaxLength(100)]
+    [MaxLength(500)]
     public string? Role { get; set; }
 
     public DateTimeOffset GrantedAt { get; set; } = DateTimeOffset.UtcNow;
@@ -129,6 +130,17 @@ public class RefreshToken
 
     [MaxLength(200)]
     public required string TokenHash { get; set; }
+
+    /// <summary>
+    /// The sign-in session this token belongs to. A refresh works only while that session is still the user's active
+    /// one, so signing out, a newer sign-in elsewhere or an admin force-logout ends every app's session at once.
+    /// </summary>
+    [MaxLength(64)]
+    public string? SessionId { get; set; }
+
+    /// <summary>The app the token was issued to ("portal" for the Portal itself).</summary>
+    [MaxLength(50)]
+    public string? AppKey { get; set; }
 
     public DateTimeOffset ExpiresAt { get; set; }
     public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
@@ -223,4 +235,37 @@ public class ChangeHistory
     public string? IpAddress { get; set; }
 
     public DateTimeOffset Timestamp { get; set; } = DateTimeOffset.UtcNow;
+}
+
+/// <summary>
+/// A one-time code from the Portal's sign-in that one app exchanges for its own tokens (OAuth 2.0 authorization code
+/// with PKCE, RFC 7636). Only the code's hash is stored; it lives 60 seconds and works once. Nothing long-lived ever
+/// travels in a URL.
+/// </summary>
+public class AuthorizationCode
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+
+    [MaxLength(100)]
+    public required string CodeHash { get; set; }
+
+    public Guid UserId { get; set; }
+
+    [MaxLength(50)]
+    public required string AppKey { get; set; }
+
+    [MaxLength(1000)]
+    public required string RedirectUri { get; set; }
+
+    /// <summary>BASE64URL(SHA256(code_verifier)); only S256 is accepted.</summary>
+    [MaxLength(100)]
+    public required string CodeChallenge { get; set; }
+
+    /// <summary>The Portal session the code was issued from; the app's tokens join that session.</summary>
+    [MaxLength(64)]
+    public string? SessionId { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; } = DateTimeOffset.UtcNow;
+    public DateTimeOffset ExpiresAt { get; set; }
+    public DateTimeOffset? UsedAt { get; set; }
 }

@@ -42,11 +42,39 @@ builder.Services.AddControllers();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
-// The Shell (browser) calls Identity directly; allow its origin.
-var shellOrigins = builder.Configuration.GetSection("QmsAuth:AllowedOrigins").Get<string[]>()
-    ?? Array.Empty<string>();
+// The Shell (browser) calls Identity directly, and so does each app's web page when it exchanges its sign-in code
+// and refreshes its tokens. Allow the Portal's origins plus the origin of every registered app return address.
+var shellOrigins = (builder.Configuration.GetSection("QmsAuth:AllowedOrigins").Get<string[]>() ?? Array.Empty<string>())
+    .Concat(builder.Configuration.GetSection("QmsAuth:Apps").GetChildren()
+        .SelectMany(app => SuiteSignIn.RegisteredRedirects(builder.Configuration, app.Key))
+        .Select(SuiteSignIn.OriginOf)
+        .OfType<string>())
+    .Where(o => !string.IsNullOrWhiteSpace(o))
+    .Distinct(StringComparer.OrdinalIgnoreCase)
+    .ToArray();
 builder.Services.AddCors(o => o.AddPolicy("shell", p =>
     p.WithOrigins(shellOrigins).AllowAnyHeader().AllowAnyMethod()));
+
+// Password guessing: sign-in, code exchange and refresh per address; signature checks per user.
+builder.Services.AddRateLimiter(o =>
+{
+    o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    o.AddPolicy("auth", ctx => System.Threading.RateLimiting.RateLimitPartition.GetFixedWindowLimiter(
+        ctx.Connection.RemoteIpAddress?.ToString() ?? "?",
+        _ => new System.Threading.RateLimiting.FixedWindowRateLimiterOptions
+        {
+            PermitLimit = builder.Configuration.GetValue("QmsAuth:RateLimits:AuthPerMinute", 30),
+            Window = TimeSpan.FromMinutes(1)
+        }));
+    o.AddPolicy("signing", ctx => System.Threading.RateLimiting.RateLimitPartition.GetFixedWindowLimiter(
+        ctx.User.FindFirst(QMSofts.Shared.Auth.QmsClaimTypes.UserId)?.Value
+            ?? ctx.Connection.RemoteIpAddress?.ToString() ?? "?",
+        _ => new System.Threading.RateLimiting.FixedWindowRateLimiterOptions
+        {
+            PermitLimit = builder.Configuration.GetValue("QmsAuth:RateLimits:SigningPerMinute", 20),
+            Window = TimeSpan.FromMinutes(1)
+        }));
+});
 
 // Identity issues tokens AND protects its own admin endpoints with them.
 // It validates against its own signing key (the same provider that signs them).
@@ -56,6 +84,9 @@ builder.Services
     {
         var authority = builder.Configuration["QmsAuth:Authority"] ?? $"http://localhost:{port}";
         var audience = builder.Configuration["QmsAuth:Audience"] ?? "qmsofts";
+
+        // Keep claim names as issued ("sub", "role", "qms_sid"); the code below reads them by those names.
+        options.MapInboundClaims = false;
 
         // Resolve the singleton key provider to validate our own signatures.
         options.TokenValidationParameters = new Microsoft.IdentityModel.Tokens.TokenValidationParameters
@@ -162,6 +193,10 @@ using (var scope = app.Services.CreateScope())
         logger.LogInformation("Schema already present.");
     }
 
+    // Tables and columns added after the first release. The create script above covers a new database; these
+    // statements bring an existing one up to date and do nothing when already applied.
+    await db.Database.ExecuteSqlRawAsync(SchemaUpgrades.Sql);
+
     await scope.ServiceProvider.GetRequiredService<IdentitySeeder>().SeedAsync();
 }
 
@@ -173,6 +208,7 @@ if (app.Environment.IsDevelopment())
 
 app.UseCors("shell");
 app.UseAuthentication();
+app.UseRateLimiter();
 app.UseAuthorization();
 app.MapControllers();
 app.MapGet("/health", () => Results.Ok(new { status = "healthy" }));
