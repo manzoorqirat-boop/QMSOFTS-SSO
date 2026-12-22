@@ -66,7 +66,23 @@ export function UserAdmin({ onBack }: { onBack: () => void }) {
   );
 }
 
-// Chips for global roles + per-app access with role pickers.
+// Per-app access, with one or more roles inside each app. Roles are stored
+// comma-separated on the grant and issued as one "app:Role" claim each.
+function splitRoles(stored: string | null): string[] {
+  return (stored ?? "").split(",").map((r) => r.trim()).filter(Boolean);
+}
+
+function joinRoles(roles: string[]): string | null {
+  const seen = new Set<string>();
+  const out = roles.filter((r) => {
+    const k = r.toLowerCase();
+    if (!r || seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+  return out.length ? out.join(",") : null;
+}
+
 function AppAccessEditor({
   apps,
   setApps,
@@ -77,15 +93,18 @@ function AppAccessEditor({
   const has = (key: string) => apps.find((a) => a.appKey === key);
   const toggleApp = (key: string) => {
     if (has(key)) setApps(apps.filter((a) => a.appKey !== key));
-    else setApps([...apps, { appKey: key, role: (APP_ROLES[key]?.[0] ?? null) }]);
+    else setApps([...apps, { appKey: key, role: null }]);
   };
-  const setRole = (key: string, role: string) =>
-    setApps(apps.map((a) => (a.appKey === key ? { ...a, role } : a)));
+  const setRoles = (key: string, roles: string[]) =>
+    setApps(apps.map((a) => (a.appKey === key ? { ...a, role: joinRoles(roles) } : a)));
 
   return (
     <div className="app-access">
       {APPS.map((a) => {
         const grant = has(a.key);
+        const held = splitRoles(grant?.role ?? null);
+        const known = APP_ROLES[a.key] ?? [];
+        const others = held.filter((r) => !known.some((k) => k.toLowerCase() === r.toLowerCase()));
         return (
           <div key={a.key} className="app-access-row">
             <button
@@ -95,16 +114,36 @@ function AppAccessEditor({
             >
               {a.label}
             </button>
-            {grant && APP_ROLES[a.key] && (
-              <select
-                className="role-select"
-                value={grant.role ?? ""}
-                onChange={(e) => setRole(a.key, e.target.value)}
-              >
-                {APP_ROLES[a.key].map((r) => (
-                  <option key={r} value={r}>{r}</option>
-                ))}
-              </select>
+            {grant && (
+              <div className="chip-row">
+                {known.map((r) => {
+                  const on = held.some((h) => h.toLowerCase() === r.toLowerCase());
+                  return (
+                    <button
+                      key={r}
+                      type="button"
+                      className={`chip ${on ? "chip-on" : ""}`}
+                      onClick={() =>
+                        setRoles(a.key, on ? held.filter((h) => h.toLowerCase() !== r.toLowerCase()) : [...held, r])
+                      }
+                    >
+                      {r}
+                    </button>
+                  );
+                })}
+                <input
+                  className="role-select"
+                  placeholder="Other roles, comma-separated"
+                  title="Role names as defined in the app"
+                  defaultValue={others.join(", ")}
+                  onBlur={(e) =>
+                    setRoles(a.key, [
+                      ...held.filter((h) => known.some((k) => k.toLowerCase() === h.toLowerCase())),
+                      ...splitRoles(e.target.value),
+                    ])
+                  }
+                />
+              </div>
             )}
           </div>
         );

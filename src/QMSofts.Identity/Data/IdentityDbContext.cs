@@ -15,6 +15,7 @@ public class IdentityDbContext : DbContext
     public DbSet<AuthAuditRecord> AuthAuditRecords => Set<AuthAuditRecord>();
     public DbSet<Setting> Settings => Set<Setting>();
     public DbSet<ChangeHistory> ChangeHistories => Set<ChangeHistory>();
+    public DbSet<AuthorizationCode> AuthorizationCodes => Set<AuthorizationCode>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -101,6 +102,12 @@ public class IdentityDbContext : DbContext
             e.Property(c => c.Id).UseIdentityByDefaultColumn();
             e.HasIndex(c => c.Timestamp);
             e.HasIndex(c => new { c.EntityType, c.EntityId });
+        });
+
+        b.Entity<AuthorizationCode>(e =>
+        {
+            e.HasIndex(c => c.CodeHash).IsUnique();
+            e.HasIndex(c => c.ExpiresAt);
         });
 
         base.OnModelCreating(b);

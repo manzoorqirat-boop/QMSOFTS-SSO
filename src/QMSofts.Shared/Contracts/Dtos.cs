@@ -62,3 +62,39 @@ public sealed record UpdateUserRequest(
     string Status);
 
 public sealed record StatusChangeRequest(string Status);
+
+/// <summary>The Portal asks for a one-time code for an app (OAuth 2.0 authorization code with PKCE).</summary>
+public sealed record AuthorizeRequest(
+    string App,
+    string RedirectUri,
+    string CodeChallenge,
+    string? CodeChallengeMethod,
+    string? State);
+
+public sealed record AuthorizeResponse(string Code, string RedirectUri, string? State);
+
+/// <summary>An app's web page exchanges its code for its own tokens.</summary>
+public sealed record TokenRequest(
+    string? GrantType,
+    string Code,
+    string CodeVerifier,
+    string RedirectUri,
+    string App);
+
+/// <summary>
+/// An app's backend checks the password a signer typed at the moment of an electronic signature (21 CFR 11.200),
+/// forwarding the signer's own access token. One password serves sign-in and signing across the suite.
+/// </summary>
+public sealed record ReauthenticateRequest(string Password, string App, string? Meaning, string? Subject);
+
+public sealed record ReauthenticateResponse(bool Verified, Guid UserId, string Name, string Email, DateTimeOffset VerifiedAt);
+
+/// <summary>The signed-in user with every app and the roles held in each.</summary>
+public sealed record MeResponse(
+    Guid Id,
+    string Email,
+    string Name,
+    string EmployeeId,
+    IReadOnlyList<string> Roles,
+    IReadOnlyList<AppGrant> Apps,
+    DateTimeOffset? SessionExpiresAt);

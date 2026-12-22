@@ -40,6 +40,8 @@ public static class AuthenticationExtensions
                 //   {authority}/.well-known/openid-configuration
                 //   {authority}/.well-known/jwks.json
                 options.Authority = authority;
+                // Keep the claim names Identity issues ("sub", "role", "qms_app") instead of .NET's long URIs.
+                options.MapInboundClaims = false;
                 options.Audience = audience;
 
                 // Railway terminates TLS at the edge; tokens travel internally.

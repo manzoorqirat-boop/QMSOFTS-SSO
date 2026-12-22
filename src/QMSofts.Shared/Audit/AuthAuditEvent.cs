@@ -37,7 +37,13 @@ public enum AuthAuditEventType
     PasswordExpired = 24,        // expiry policy forced change
     PasswordChangeFailed = 25,
     UserReactivated = 26,
-    SettingChanged = 27
+    SettingChanged = 27,
+
+    // ── One sign-in across the suite ──
+    /// <summary>A signed-in user entered an app through the Portal (authorization code exchanged).</summary>
+    AppSignIn = 28,
+    /// <summary>An app's sign-in code was refused (expired, reused, wrong verifier or return address).</summary>
+    AppSignInRefused = 29
 }
 
 /// <summary>

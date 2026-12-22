@@ -66,6 +66,8 @@ public sealed class IdentitySeeder
                 UserRoles = new() { },
                 AppEntitlements = new()
                 {
+                    new AppEntitlement { AppKey = QmsApps.Qms, Role = "Admin" },
+                    new AppEntitlement { AppKey = QmsApps.Docm },
                     new AppEntitlement { AppKey = QmsApps.Parakh },
                     new AppEntitlement { AppKey = QmsApps.Eres }
                 }

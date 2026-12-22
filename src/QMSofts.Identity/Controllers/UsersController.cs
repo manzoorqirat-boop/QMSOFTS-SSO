@@ -114,7 +114,7 @@ public class UsersController : ControllerBase
         var roles = await _db.Roles.Where(r => req.Roles.Contains(r.Name)).ToListAsync(ct);
         foreach (var r in roles) user.UserRoles.Add(new UserRole { Role = r, User = user });
         foreach (var g in req.Apps.DistinctBy(a => a.AppKey))
-            user.AppEntitlements.Add(new AppEntitlement { AppKey = g.AppKey, Role = g.Role, User = user });
+            user.AppEntitlements.Add(new AppEntitlement { AppKey = g.AppKey, Role = AppRoleList.Join(AppRoleList.Split(g.Role)), User = user });
 
         _db.Users.Add(user);
         await _db.SaveChangesAsync(ct);
@@ -160,7 +160,7 @@ public class UsersController : ControllerBase
         var afterApps = req.Apps.Select(a => a.AppKey).ToHashSet();
         user.AppEntitlements.Clear();
         foreach (var g in req.Apps.DistinctBy(a => a.AppKey))
-            user.AppEntitlements.Add(new AppEntitlement { AppKey = g.AppKey, Role = g.Role, UserId = user.Id });
+            user.AppEntitlements.Add(new AppEntitlement { AppKey = g.AppKey, Role = AppRoleList.Join(AppRoleList.Split(g.Role)), UserId = user.Id });
         if (!beforeApps.SetEquals(afterApps))
             user.TokenVersion++;
 

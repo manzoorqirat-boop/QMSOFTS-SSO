@@ -2,6 +2,7 @@ using Microsoft.EntityFrameworkCore;
 using QMSofts.Identity.Data;
 using QMSofts.Identity.Models;
 using QMSofts.Shared.Audit;
+using QMSofts.Shared.Auth;
 using QMSofts.Shared.Contracts;
 
 namespace QMSofts.Identity.Services;
@@ -28,6 +29,14 @@ public sealed class AuthResult
         Error = "You are already logged in on another session.", ActiveSessionIp = activeIp
     };
     public static AuthResult LoggedOut() => new() { Succeeded = false, LoggedOutAll = true };
+}
+
+/// <summary>Outcome of a suite sign-in call: an HTTP status, and either a value or an error message.</summary>
+public sealed record SuiteResult<T>(int Status, T? Value, string? Error, int? RemainingAttempts = null)
+{
+    public bool Succeeded => Status is >= 200 and < 300;
+    public static SuiteResult<T> Ok(T value) => new(200, value, null);
+    public static SuiteResult<T> Fail(int status, string error, int? remaining = null) => new(status, default, error, remaining);
 }
 
 public sealed class AuthService
@@ -166,7 +175,9 @@ public sealed class AuthService
         {
             UserId = user.Id,
             TokenHash = refreshHash,
-            ExpiresAt = now.AddDays(RefreshDays)
+            SessionId = sid,
+            AppKey = "portal",
+            ExpiresAt = RefreshExpiry(user, now)
         });
         await _db.SaveChangesAsync(ct);
 
@@ -191,9 +202,19 @@ public sealed class AuthService
         if (user.Status != UserStatus.Active)
             return AuthResult.Fail("Account is not active.");
 
+        // The token only lives as long as the sign-in session it came from. Signing out, a newer sign-in or an admin
+        // force-logout ends that session, and with it every app's ability to refresh.
+        if (!SessionIsLive(user, stored.SessionId))
+        {
+            stored.RevokedAt = DateTimeOffset.UtcNow;
+            await _db.SaveChangesAsync(ct);
+            await _audit.RecordAsync(AuthAuditEventType.SessionExpired, user.Id, user.Email, appKey: stored.AppKey,
+                detail: "refresh refused: session ended", ct: ct);
+            return AuthResult.Fail("Your session has ended. Please sign in again.");
+        }
+
         stored.RevokedAt = DateTimeOffset.UtcNow;
 
-        // Reuse the current active session id so the rotated token stays valid.
         var timeoutMins = Math.Max(1, await _settings.GetIntAsync("sessionTimeout", 480, ct));
         var (access, expiresAt) = IssueToken(user, user.ActiveSessionId, timeoutMins);
         var (rawRefresh, refreshHash) = _tokens.CreateRefreshToken();
@@ -201,11 +222,13 @@ public sealed class AuthService
         {
             UserId = user.Id,
             TokenHash = refreshHash,
-            ExpiresAt = DateTimeOffset.UtcNow.AddDays(RefreshDays)
+            SessionId = stored.SessionId,
+            AppKey = stored.AppKey,
+            ExpiresAt = RefreshExpiry(user, DateTimeOffset.UtcNow)
         });
         await _db.SaveChangesAsync(ct);
 
-        await _audit.RecordAsync(AuthAuditEventType.TokenRefreshed, user.Id, user.Email, ct: ct);
+        await _audit.RecordAsync(AuthAuditEventType.TokenRefreshed, user.Id, user.Email, appKey: stored.AppKey, ct: ct);
         return AuthResult.Ok(new TokenResponse(access, rawRefresh, expiresAt, ToProfile(user)));
     }
 
@@ -215,8 +238,12 @@ public sealed class AuthService
         if (user is null) return;
         user.ActiveSessionId = null;
         user.SessionExpiresAt = null;
+        var now = DateTimeOffset.UtcNow;
+        var live = await _db.RefreshTokens.Where(t => t.UserId == userId && t.RevokedAt == null).ToListAsync(ct);
+        foreach (var t in live) t.RevokedAt = now;
         await _db.SaveChangesAsync(ct);
-        await _audit.RecordAsync(AuthAuditEventType.Logout, user.Id, user.Email, ct: ct);
+        await _audit.RecordAsync(AuthAuditEventType.Logout, user.Id, user.Email,
+            detail: "signed out of every QMSofts app", ct: ct);
     }
 
     // ── Change password (history + reuse + complexity, mirrors ERES) ──
@@ -273,14 +300,229 @@ public sealed class AuthService
         return AuthResult.Ok(null!);
     }
 
+    // ── One sign-in across the suite ──
+
+    /// <summary>
+    /// Issues a one-time code for an app to the user signed in to the Portal. The app must be registered with the
+    /// return address, the user must hold access to the app, and the Portal session must still be live.
+    /// </summary>
+    public async Task<SuiteResult<AuthorizeResponse>> AuthorizeAsync(
+        Guid userId, string? sid, AuthorizeRequest req, CancellationToken ct = default)
+    {
+        var app = (req.App ?? "").Trim().ToLowerInvariant();
+        if (!string.Equals(req.CodeChallengeMethod ?? "S256", "S256", StringComparison.Ordinal))
+            return SuiteResult<AuthorizeResponse>.Fail(400, "Only the S256 code challenge method is accepted.");
+        if (!SuiteSignIn.IsValidChallenge(req.CodeChallenge))
+            return SuiteResult<AuthorizeResponse>.Fail(400, "The code challenge is not valid.");
+
+        var registered = SuiteSignIn.RegisteredRedirects(_config, app);
+        if (registered.Count == 0)
+            return SuiteResult<AuthorizeResponse>.Fail(400, $"The app \"{app}\" is not registered for sign-in.");
+        if (!SuiteSignIn.IsAllowedRedirect(req.RedirectUri, registered))
+        {
+            await _audit.RecordAsync(AuthAuditEventType.AppSignInRefused, userId, appKey: app,
+                detail: "return address not registered", ct: ct);
+            return SuiteResult<AuthorizeResponse>.Fail(400, "This return address is not registered for the app.");
+        }
+
+        var user = await _db.Users.Include(u => u.AppEntitlements).FirstOrDefaultAsync(u => u.Id == userId, ct);
+        if (user is null || user.Status != UserStatus.Active)
+            return SuiteResult<AuthorizeResponse>.Fail(401, "Please sign in again.");
+        if (!SessionIsLive(user, sid))
+            return SuiteResult<AuthorizeResponse>.Fail(401, "Your session has ended. Please sign in again.");
+        if (user.MustChangePassword)
+            return SuiteResult<AuthorizeResponse>.Fail(403, "Choose a new password first.");
+        if (!user.AppEntitlements.Any(a => a.AppKey == app))
+        {
+            await _audit.RecordAsync(AuthAuditEventType.AppEntryDenied, user.Id, user.Email, app,
+                detail: "no access to this app", ct: ct);
+            return SuiteResult<AuthorizeResponse>.Fail(403, "You don't have access to this app. Ask your administrator.");
+        }
+
+        var (code, hash) = SuiteSignIn.NewCode();
+        var now = DateTimeOffset.UtcNow;
+        _db.AuthorizationCodes.Add(new AuthorizationCode
+        {
+            CodeHash = hash,
+            UserId = user.Id,
+            AppKey = app,
+            RedirectUri = req.RedirectUri,
+            CodeChallenge = req.CodeChallenge,
+            SessionId = sid,
+            CreatedAt = now,
+            ExpiresAt = now.AddSeconds(SuiteSignIn.CodeLifetimeSeconds),
+        });
+
+        // Old codes are useless after a minute; keep the table small.
+        var stale = await _db.AuthorizationCodes.Where(c => c.ExpiresAt < now.AddHours(-1)).ToListAsync(ct);
+        _db.AuthorizationCodes.RemoveRange(stale);
+        await _db.SaveChangesAsync(ct);
+
+        return SuiteResult<AuthorizeResponse>.Ok(new AuthorizeResponse(code, req.RedirectUri, req.State));
+    }
+
+    /// <summary>Exchanges a one-time code for the app's own tokens. The code works once, for 60 seconds.</summary>
+    public async Task<SuiteResult<TokenResponse>> ExchangeCodeAsync(TokenRequest req, CancellationToken ct = default)
+    {
+        if (!string.IsNullOrEmpty(req.GrantType) && req.GrantType != "authorization_code")
+            return SuiteResult<TokenResponse>.Fail(400, "Unsupported grant type.");
+        if (string.IsNullOrWhiteSpace(req.Code))
+            return SuiteResult<TokenResponse>.Fail(400, "The sign-in code is missing.");
+
+        var app = (req.App ?? "").Trim().ToLowerInvariant();
+        var hash = SuiteSignIn.HashCode(req.Code);
+        var stored = await _db.AuthorizationCodes.FirstOrDefaultAsync(c => c.CodeHash == hash, ct);
+        var now = DateTimeOffset.UtcNow;
+
+        string? problem = stored switch
+        {
+            null => "unknown code",
+            { UsedAt: not null } => "code already used",
+            _ when stored.ExpiresAt <= now => "code expired",
+            _ when stored.AppKey != app => "code issued to another app",
+            _ when !string.Equals(stored.RedirectUri, req.RedirectUri, StringComparison.Ordinal) => "return address differs",
+            _ when !SuiteSignIn.VerifierMatches(req.CodeVerifier, stored.CodeChallenge) => "code verifier does not match",
+            _ => null,
+        };
+
+        if (stored is not null && stored.UsedAt is null)
+        {
+            // Any attempt uses the code up, so it cannot be guessed at.
+            stored.UsedAt = now;
+            await _db.SaveChangesAsync(ct);
+        }
+
+        if (problem is not null)
+        {
+            await _audit.RecordAsync(AuthAuditEventType.AppSignInRefused, stored?.UserId, appKey: app, detail: problem, ct: ct);
+            return SuiteResult<TokenResponse>.Fail(400, "This sign-in link has expired. Please sign in again.");
+        }
+
+        var user = await _db.Users
+            .Include(u => u.UserRoles).ThenInclude(ur => ur.Role)
+            .Include(u => u.AppEntitlements)
+            .FirstOrDefaultAsync(u => u.Id == stored!.UserId, ct);
+        if (user is null || user.Status != UserStatus.Active || !SessionIsLive(user, stored!.SessionId))
+            return SuiteResult<TokenResponse>.Fail(401, "Your session has ended. Please sign in again.");
+        if (!user.AppEntitlements.Any(a => a.AppKey == app))
+            return SuiteResult<TokenResponse>.Fail(403, "You don't have access to this app.");
+
+        var timeoutMins = Math.Max(1, await _settings.GetIntAsync("sessionTimeout", 480, ct));
+        var (access, expiresAt) = IssueToken(user, user.ActiveSessionId, timeoutMins);
+        var (rawRefresh, refreshHash) = _tokens.CreateRefreshToken();
+        _db.RefreshTokens.Add(new RefreshToken
+        {
+            UserId = user.Id,
+            TokenHash = refreshHash,
+            SessionId = stored.SessionId,
+            AppKey = app,
+            ExpiresAt = RefreshExpiry(user, now)
+        });
+        await _db.SaveChangesAsync(ct);
+        await _audit.RecordAsync(AuthAuditEventType.AppSignIn, user.Id, user.Email, app, ct: ct);
+
+        return SuiteResult<TokenResponse>.Ok(new TokenResponse(access, rawRefresh, expiresAt, ToProfile(user)));
+    }
+
+    /// <summary>
+    /// Checks the password typed at an electronic signature in any app. Wrong passwords count toward the same lockout
+    /// as sign-in, and every attempt is in the sign-in audit trail with the app, the meaning and what was signed.
+    /// </summary>
+    public async Task<SuiteResult<ReauthenticateResponse>> ReauthenticateAsync(
+        Guid userId, string? sid, ReauthenticateRequest req, CancellationToken ct = default)
+    {
+        var app = (req.App ?? "").Trim().ToLowerInvariant();
+        var what = $"{Trim(req.Meaning, 100) ?? "signature"}: {Trim(req.Subject, 300) ?? "-"}";
+        var user = await _db.Users.Include(u => u.AppEntitlements).FirstOrDefaultAsync(u => u.Id == userId, ct);
+        if (user is null || user.Status != UserStatus.Active)
+            return SuiteResult<ReauthenticateResponse>.Fail(401, "Please sign in again.");
+        if (!SessionIsLive(user, sid))
+            return SuiteResult<ReauthenticateResponse>.Fail(401, "Your session has ended. Please sign in again.");
+        if (!user.AppEntitlements.Any(a => a.AppKey == app))
+            return SuiteResult<ReauthenticateResponse>.Fail(403, "You don't have access to this app.");
+
+        if (user.LockedUntil is { } until && until > DateTimeOffset.UtcNow)
+        {
+            await _audit.RecordAsync(AuthAuditEventType.SignatureAuthentication, user.Id, user.Email, app,
+                detail: $"refused, account locked. {what}", ct: ct);
+            return SuiteResult<ReauthenticateResponse>.Fail(423,
+                "Your account is locked after too many wrong passwords. Try again later or ask an administrator.");
+        }
+
+        var (maxAttempts, lockoutDuration) = await _settings.GetLockoutConfigAsync(ct);
+        if (string.IsNullOrEmpty(req.Password) || !BCrypt.Net.BCrypt.Verify(req.Password, user.PasswordHash))
+        {
+            user.FailedLoginCount++;
+            var remaining = Math.Max(0, maxAttempts - user.FailedLoginCount);
+            if (user.FailedLoginCount >= maxAttempts)
+            {
+                user.LockedUntil = DateTimeOffset.UtcNow.Add(lockoutDuration);
+                await _db.SaveChangesAsync(ct);
+                await _audit.RecordAsync(AuthAuditEventType.SignatureAuthentication, user.Id, user.Email, app,
+                    detail: $"failed, wrong password. {what}", ct: ct);
+                await _audit.RecordAsync(AuthAuditEventType.AccountLocked, user.Id, user.Email, app,
+                    detail: $"locked after {maxAttempts} failed attempts while signing", ct: ct);
+                return SuiteResult<ReauthenticateResponse>.Fail(423,
+                    "Wrong password. Your account is now locked; try again later or ask an administrator.");
+            }
+
+            await _db.SaveChangesAsync(ct);
+            await _audit.RecordAsync(AuthAuditEventType.SignatureAuthentication, user.Id, user.Email, app,
+                detail: $"failed, wrong password ({user.FailedLoginCount} of {maxAttempts}). {what}", ct: ct);
+            return SuiteResult<ReauthenticateResponse>.Fail(401, "Wrong password.", remaining);
+        }
+
+        user.FailedLoginCount = 0;
+        user.LockedUntil = null;
+        await _db.SaveChangesAsync(ct);
+        var at = DateTimeOffset.UtcNow;
+        await _audit.RecordAsync(AuthAuditEventType.SignatureAuthentication, user.Id, user.Email, app,
+            detail: $"verified. {what}", ct: ct);
+        return SuiteResult<ReauthenticateResponse>.Ok(new ReauthenticateResponse(true, user.Id, user.Name, user.Email, at));
+    }
+
+    public async Task<MeResponse?> GetMeAsync(Guid userId, CancellationToken ct = default)
+    {
+        var user = await _db.Users
+            .Include(u => u.UserRoles).ThenInclude(ur => ur.Role)
+            .Include(u => u.AppEntitlements)
+            .FirstOrDefaultAsync(u => u.Id == userId, ct);
+        return user is null
+            ? null
+            : new MeResponse(user.Id, user.Email, user.Name, user.EmployeeId,
+                user.UserRoles.Select(ur => ur.Role.Name).ToList(),
+                user.AppEntitlements.Select(a => new AppGrant(a.AppKey, a.Role)).ToList(),
+                user.SessionExpiresAt);
+    }
+
     // ── Helpers ──
+
+    /// <summary>
+    /// A session is live while it is the user's active one and has not timed out. Tokens from before this change
+    /// carry no session id and are treated as live only while the user has some active session.
+    /// </summary>
+    private static bool SessionIsLive(User user, string? sid)
+    {
+        if (user.ActiveSessionId is null || user.SessionExpiresAt is not { } exp || exp <= DateTimeOffset.UtcNow)
+            return false;
+        return sid is null || sid == user.ActiveSessionId;
+    }
+
+    /// <summary>A refresh token never outlives the session it belongs to.</summary>
+    private DateTimeOffset RefreshExpiry(User user, DateTimeOffset now)
+    {
+        var byDays = now.AddDays(RefreshDays);
+        return user.SessionExpiresAt is { } exp && exp < byDays ? exp : byDays;
+    }
+
+    private static string? Trim(string? value, int max) =>
+        string.IsNullOrWhiteSpace(value) ? null : value.Length <= max ? value.Trim() : value[..max].Trim();
+
     private (string token, DateTimeOffset expiresAt) IssueToken(User user, string? sid, int? timeoutMins = null)
     {
         var roles = user.UserRoles.Select(ur => ur.Role.Name).ToList();
         var apps = user.AppEntitlements.Select(a => a.AppKey).ToList();
-        var appRoles = user.AppEntitlements
-            .Where(a => !string.IsNullOrEmpty(a.Role))
-            .ToDictionary(a => a.AppKey, a => a.Role!);
+        var appRoles = AppRoleList.ClaimValues(user.AppEntitlements.Select(a => (a.AppKey, a.Role)));
         return _tokens.CreateAccessToken(user, roles, apps, appRoles, sid, timeoutMins);
     }
 

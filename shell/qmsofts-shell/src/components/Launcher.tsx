@@ -36,9 +36,6 @@ export function Launcher({
 }) {
   const { user, signOut } = useAuth();
 
-  // localStorage holds the refresh token used for app handoff.
-  const refreshToken = localStorage.getItem("qms.refresh");
-
   // Only tiles the user is entitled to (qms_app claim) appear.
   const entitled = APP_REGISTRY.filter((app) => user?.apps.includes(app.key));
 
@@ -121,7 +118,7 @@ export function Launcher({
                 <button
                   key={app.key}
                   className="tile"
-                  onClick={() => launchApp(app, refreshToken)}
+                  onClick={() => launchApp(app)}
                   aria-label={`Open ${app.name} — ${app.tagline}`}
                 >
                   <div className="tile-top">
